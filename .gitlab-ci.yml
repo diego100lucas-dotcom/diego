@@ -1,0 +1,335 @@
+stages:
+  - security
+  - format
+  - build
+  - test
+  - distribute_qa
+  - deploy
+  - e2e
+
+include:
+  - template: Jobs/SAST.gitlab-ci.yml
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - template: Jobs/Dependency-Scanning.v2.gitlab-ci.yml
+
+# Global Variables
+variables:
+  GCS_BUCKET: "green-ios-builds"
+  SAST_EXCLUDED_PATHS: "node_modules, .git"
+  DS_MAX_DEPTH: 5
+  AST_ENABLE_MR_PIPELINES: "false"
+
+# FORMAT
+
+.setup_env:
+  before_script:
+    - export LC_ALL=en_US.UTF-8
+    - export LANG=en_US.UTF-8
+    - ruby --version && gem --version && fastlane --version
+
+check_format:
+  stage: format
+  extends: .setup_env
+  tags:
+    - mini
+  script:
+    - fastlane run swiftlint
+
+check_localization:
+  stage: format
+  extends: .setup_env
+  needs: []
+  tags:
+    - mini
+  script:
+    - python3 tools/check_localization.py
+
+# BUILD
+build_strings:
+  stage: build
+  when: manual
+  artifacts:
+    name: "green-ios-strings-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - translations
+  tags:
+    - mini
+  variables:
+    TX_TOKEN: $TX_TOKEN
+  script:
+    - ./tools/transifex.sh -t ${TX_TOKEN}
+    - mkdir translations
+    - cp -rf gaios/*.lproj translations
+    - rm -rf translations/Base.lproj
+
+qa_debug_simulator:
+  stage: build
+  when: manual
+  extends: .setup_env
+  tags:
+    - mini
+  artifacts:
+    name: "green-ios-debug-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - debug/Build/Products/Debug-iphonesimulator/gaios.app
+  variables:
+    GDK_COMMIT: latest
+  script:
+    - if [ "$GDK_COMMIT" != "latest" ]; then GDK_OPT="-c $GDK_COMMIT"; fi
+    - ./tools/fetch_gdk_binaries.sh $GDK_OPT
+    - fastlane build_unsigned_debug
+
+development:
+  stage: build
+  extends: .setup_env
+  tags:
+    - osx-m4
+  artifacts:
+    name: "green-ios-development-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - dev
+  variables:
+    GDK_COMMIT: "latest"
+  script:
+    - if [ "$GDK_COMMIT" != "latest" ]; then GDK_OPT="-c $GDK_COMMIT"; fi
+    - ./tools/fetch_gdk_binaries.sh $GDK_OPT
+    - fastlane dev_release
+
+production:
+  stage: build
+  when: manual
+  extends: .setup_env
+  tags:
+    - osx-m4
+  artifacts:
+    name: "green-ios-production-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - prod
+  variables:
+    GDK_COMMIT: latest
+  script:
+    - if [ "$GDK_COMMIT" != "latest" ]; then GDK_OPT="-c $GDK_COMMIT"; fi
+    - ./tools/fetch_gdk_binaries.sh $GDK_OPT
+    - ruby --version && gem --version && fastlane --version
+    - fastlane prod_release
+
+# SECURITY
+sast:
+  stage: security
+
+secret_detection:
+  stage: security
+
+dependency-scanning:
+  stage: security
+
+# UPLOAD
+.distribute: &distribute
+  - ./tools/distribute.sh --app **/*.ipa --dest $FOLDER --url $LINK
+  - echo "$LINK/index.html" | tee -a link | qrencode -t UTF8 && cat link
+
+.upload_countly: &upload_countly
+  - mkdir tmp && unzip ./**/*.app.dSYM.zip -d tmp
+  - COUNTLY_UPLOADER=$(find ~/Library/Developer/Xcode/DerivedData -iname countly_dsym_uploader.sh | head -n 1)
+  - find ./tmp -name \*.dSYM -exec $COUNTLY_UPLOADER $COUNTLY_APP_HOST $COUNTLY_APP_KEY {} \;
+
+distribute_development:
+  stage: distribute_qa
+  needs: ["development"]
+  tags:
+    - osx-m4
+  artifacts:
+    name: "green-ios-development-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - dev
+  variables:
+    COUNTLY_APP_KEY: $COUNTLY_APP_KEY_DEV
+    COUNTLY_APP_HOST: $COUNTLY_APP_HOST
+    FOLDER: "dev"
+    LINK: "https://storage.googleapis.com/green-ios-builds/$CI_PROJECT_NAME-$CI_COMMIT_SHA-dev"
+  script:
+    - *upload_countly
+    - *distribute
+
+distribute_production:
+  stage: distribute_qa
+  needs: ["production"]
+  tags:
+    - osx-m4
+  artifacts:
+    name: "green-ios-production-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - prod
+  variables:
+    COUNTLY_APP_KEY: $COUNTLY_APP_KEY_PROD
+    COUNTLY_APP_HOST: $COUNTLY_APP_HOST
+    FOLDER: "prod"
+    LINK: "https://storage.googleapis.com/green-ios-builds/$CI_PROJECT_NAME-$CI_COMMIT_SHA-prod"
+  script:
+    - *upload_countly
+    - *distribute
+
+# STORE
+
+upload_apple_store:
+  when: manual
+  stage: deploy
+  needs: ["distribute_production"]
+  tags:
+    - osx-m4
+  artifacts:
+    name: "green-ios-production-$CI_COMMIT_REF_NAME"
+    expire_in: 1 day
+    when: on_success
+    paths:
+      - prod
+  script:
+    - fastlane upload_apple_store --verbose
+  timeout: 2 hours
+
+# GCLOUD
+
+.cp_gcloud: &cp_gcloud
+  - echo gs://$URLPATH
+  - TMPF=$(mktemp) || exit 1
+  - echo $GCLOUD_PUSH_KEY > $TMPF
+  - export GOOGLE_APPLICATION_CREDENTIALS=$TMPF
+  - gcloud auth activate-service-account --key-file=$TMPF
+  - gsutil cp -r $CI_PROJECT_DIR/$FOLDER gs://$URLPATH
+  - echo "https://storage.googleapis.com/$URLPATH/index.html"
+
+cp_gcloud_development:
+  image: blockstream/gcloud-docker-tf:1.1.7
+  needs: ["distribute_development"]
+  tags:
+    - ga
+  stage: deploy
+  variables:
+    FOLDER: "dev"
+    URLPATH: "green-ios-builds/$CI_PROJECT_NAME-$CI_COMMIT_SHA-dev"
+  script:
+    - *cp_gcloud
+
+cp_gcloud_production:
+  image: blockstream/gcloud-docker-tf:1.1.7
+  needs: ["distribute_production"]
+  tags:
+    - ga
+  stage: deploy
+  variables:
+    FOLDER: "prod"
+    URLPATH: "green-ios-builds/$CI_PROJECT_NAME-$CI_COMMIT_SHA-prod"
+  script:
+    - *cp_gcloud
+
+# ============================================
+# E2E TEST TRIGGER WORKFLOWS
+# ============================================
+
+# E2E Build Template (Simulator .app for Maestro)
+.e2e_build_template:
+  stage: build
+  extends: .setup_env
+  tags:
+    - osx-m4
+  variables:
+    GDK_COMMIT: latest
+  script:
+    - if [ "$GDK_COMMIT" != "latest" ]; then GDK_OPT="-c $GDK_COMMIT"; fi
+    - ./tools/fetch_gdk_binaries.sh $GDK_OPT
+    - fastlane build_unsigned_debug
+    - cd debug/Build/Products/Debug-iphonesimulator && zip -r ../../../../gaios.app.zip gaios.app
+  artifacts:
+    paths:
+      - gaios.app.zip
+    expire_in: 1 day
+  timeout: 45 minutes
+
+# E2E Upload Template
+.e2e_upload_template:
+  stage: e2e
+  image: blockstream/gcloud-docker-tf:1.1.7
+  tags:
+    - ga
+  script:
+    - TMPF=$(mktemp) || exit 1
+    - echo $GCLOUD_PUSH_KEY > $TMPF
+    - export GOOGLE_APPLICATION_CREDENTIALS=$TMPF
+    - gcloud auth activate-service-account --key-file=$TMPF
+    - gsutil cp gaios.app.zip "gs://${GCS_BUCKET}/${E2E_APP_NAME}"
+    - echo "https://storage.googleapis.com/${GCS_BUCKET}/${E2E_APP_NAME}"
+
+# --- Nightly E2E Jobs ---
+
+e2e:nightly:build:
+  extends: .e2e_build_template
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+e2e:nightly:upload:
+  extends: .e2e_upload_template
+  needs: ["e2e:nightly:build"]
+  variables:
+    E2E_APP_NAME: "${CI_PROJECT_NAME}-${CI_COMMIT_SHA}-nightly.app.zip"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+e2e:nightly:trigger:
+  stage: e2e
+  needs:
+    - e2e:nightly:upload
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  trigger:
+    project: blockstream/green/maestro-blockstream
+  variables:
+    UPSTREAM_IOS_APP_URL: "https://storage.googleapis.com/${GCS_BUCKET}/${CI_PROJECT_NAME}-${CI_COMMIT_SHA}-nightly.app.zip"
+    UPSTREAM_IOS_APP_ID: "io.blockstream.greendev"
+    UPSTREAM_MODE: "full"
+    UPSTREAM_COMMIT_SHA: $CI_COMMIT_SHA
+    UPSTREAM_TYPE: "nightly"
+
+# --- Release E2E Jobs ---
+
+e2e:release:build:
+  extends: .e2e_build_template
+  needs: []
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^release_\d+\.\d+\.\d+/
+
+e2e:release:upload:
+  extends: .e2e_upload_template
+  needs: ["e2e:release:build"]
+  variables:
+    E2E_APP_NAME: "${CI_PROJECT_NAME}-${CI_COMMIT_TAG}.app.zip"
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^release_\d+\.\d+\.\d+/
+
+e2e:release:trigger:
+  stage: e2e
+  needs:
+    - e2e:release:upload
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^release_\d+\.\d+\.\d+/
+  trigger:
+    project: blockstream/green/maestro-blockstream
+  variables:
+    UPSTREAM_IOS_APP_URL: "https://storage.googleapis.com/${GCS_BUCKET}/${CI_PROJECT_NAME}-${CI_COMMIT_TAG}.app.zip"
+    UPSTREAM_IOS_APP_ID: "io.blockstream.greendev"
+    UPSTREAM_MODE: "full"
+    UPSTREAM_COMMIT_SHA: $CI_COMMIT_SHA
+    UPSTREAM_COMMIT_TAG: $CI_COMMIT_TAG
+    UPSTREAM_TYPE: "release"

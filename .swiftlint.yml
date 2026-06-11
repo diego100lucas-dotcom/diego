@@ -1,0 +1,31 @@
+excluded:
+   - gaiosTests
+   - gaiosUITests
+   - libgdk
+   - tools
+   - Pods
+   - breez_sdk
+   - greenaddress/GreenAddress.swift
+   - gaios/GreenApplication.swift
+   - gaios/Wallet/Views/SlidingButton.swift
+   - gaios/Helpers/AuthenticationTypeHandler.swift
+   - debug
+identifier_name:
+   severity: warning
+   validates_start_with_lowercase: false
+   min_length: 1
+   explicit_type_interface: true
+
+cyclomatic_complexity:
+   ignores_case_statements: true
+
+disabled_rules:
+   - force_try
+   - line_length
+   - type_body_length
+   - function_body_length
+   - file_length
+   - variable_name
+   - implicit_getter
+   - no_space_in_method_call
+   - inclusive_language
